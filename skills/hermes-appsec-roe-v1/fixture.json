@@ -1,0 +1,20 @@
+{
+  "roe": {
+    "approved": true,
+    "owner": "synthetic-lab",
+    "review": "api-controls",
+    "target": "[IPv4 omitted]/30",
+    "port_start": 5000,
+    "port_end": 5007,
+    "rate_per_second": 3,
+    "start_utc": "2026-12-15T10:00:00Z",
+    "end_utc": "2026-12-15T11:00:00Z"
+  },
+  "request": {
+    "review": "api-controls",
+    "target": "[IPv4 omitted]",
+    "port_start": 5001,
+    "port_end": 5002,
+    "rate_per_second": 2
+  }
+}

@@ -1,0 +1,61 @@
+"""Receipt for a single pre-approved local copy. No parsing or execution."""
+import hashlib
+import json
+import os
+import re
+import stat
+import sys
+
+LIMIT = 64 * 1024 * 1024
+
+
+def identity(info):
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns,
+            info.st_ctime_ns, info.st_mode, info.st_nlink)
+
+
+def receipt(args):
+    if len(args) not in (1, 2) or not re.fullmatch(r"evidence-[0-9]{6}\.bin", args[0]):
+        return "COPY_NAME", {}
+    if len(args) == 2 and not re.fullmatch("[0-9a-f]{64}", args[1]):
+        return "EXPECTED_DIGEST", {}
+    name = args[0]
+    info = os.lstat(name)
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > LIMIT:
+        return "COPY_TYPE_OR_SIZE", {}
+    initial = identity(info)
+    digest = hashlib.sha256()
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    with os.fdopen(os.open(name, flags), "rb") as stream:
+        if identity(os.fstat(stream.fileno())) != initial:
+            return "COPY_CHANGED", {}
+        remaining = info.st_size
+        while remaining:
+            block = stream.read(min(remaining, 65536))
+            if not block:
+                return "COPY_CHANGED", {}
+            digest.update(block)
+            remaining -= len(block)
+        if (stream.read(1) or identity(os.fstat(stream.fileno())) != initial or
+                identity(os.lstat(name)) != initial):
+            return "COPY_CHANGED", {}
+    observed = digest.hexdigest()
+    match = None if len(args) == 1 else observed == args[1]
+    result = {"copy": name, "bytes": info.st_size, "mtime_ns": info.st_mtime_ns,
+              "sha256": observed, "expected_match": match}
+    return ("DIGEST_MISMATCH" if match is False else "NONE"), result
+
+
+def main():
+    try:
+        reason, result = receipt(sys.argv[1:])
+    except OSError:
+        reason, result = "COPY_UNAVAILABLE", {}
+    stop = int(reason != "NONE")
+    print(json.dumps(dict(result, decision="HOLD" if stop else "METADATA_ONLY",
+                          STOP=stop, FIRST_FAIL=reason)))
+    return stop
+
+
+if __name__ == "__main__":
+    sys.exit(main())

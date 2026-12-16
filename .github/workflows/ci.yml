@@ -1,0 +1,27 @@
+name: Offline skill checks
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        python: ["3.11", "3.14"]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Check file names and contents for private data
+        run: python -I -B -S test_install.py -v Privacy
+      - name: Verify the package, installer and offline examples
+        run: python -I -B -S test_install.py -v Integrity Installer Helpers

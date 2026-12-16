@@ -1,0 +1,49 @@
+{
+  "DELETE_AUTHORIZED": 0,
+  "active": false,
+  "auto_promote": false,
+  "entrypoint": null,
+  "evidence_class": "FIXTURE",
+  "holds": {
+    "BROKER_ACTIVATION": "HELD",
+    "C3_LIVE_LP13": "HELD",
+    "C3_LIVE_LP14": "HELD",
+    "C5_APPLY": "HELD",
+    "CLOUDFLARE_MUTATIONS": "HELD",
+    "FOUR_RL_PROPOSALS": "HELD",
+    "GIT_PUSH": "HELD",
+    "K4_ACTIVATION_CUTOVER_ACK": "HELD",
+    "K4_INTEGRATED_REPLAY": "HELD",
+    "LIVE_TRADING": "HELD",
+    "N8N_ACTIVATION": "HELD",
+    "N8N_UPGRADE": "HELD",
+    "PROPOSED_ONLY_PUBLISH": "HELD",
+    "REAL_VAULT_WRITES": "HELD",
+    "STEP8_MERGE": "HELD",
+    "prop_36f891572052d658": "HELD",
+    "prop_69a53b390bc0c18f": "HELD",
+    "prop_6be95221935f9cb7": "HELD",
+    "prop_7f0c1cca58a88b52": "HELD"
+  },
+  "ipv4_redactions": {
+    "SKILL.md": 1,
+    "fixture.json": 2,
+    "test_tool.py": 24,
+    "tool.py": 1
+  },
+  "name": "hermes-appsec-roe-v1",
+  "network_allowed": false,
+  "pins_sha256": "224b9bebbb6b80d49880f5b57c29c882aa663ace5955f29bd24bf4bc07c62e5c",
+  "provider_calls_authorized": false,
+  "release_authorized": false,
+  "released_holds": [],
+  "safety_gate": "GATE_NOT_RUN",
+  "source": "W104-T6",
+  "source_sha256": {
+    "SKILL.md": "a7ebcf62660e717a1ba8b813a13b862afc3f3fc45e7372b182cf7e4d5495965b",
+    "fixture.json": "b3a7354548b14a766d0e57e2e06903f0d7bdd6c982b146b0183d15a139824580",
+    "governance.json": "a681a6d750d1ab8a9c6be3d7e4c077fc2bdc987c7f3f3390362ab1bcc50b3cfe",
+    "test_tool.py": "21538718351398d6af62a0daee334ed542b7b524d1e0aa291172106a4cd15664",
+    "tool.py": "6acba089d706d8a88566804a096b772499fbfe6e6b6eea73787ecf313108c6de"
+  }
+}

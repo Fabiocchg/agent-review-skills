@@ -1,0 +1,175 @@
+"""Static metadata only for one pinned synthetic fixture. Based on W103-T5."""
+
+from collections import Counter
+from hashlib import sha256
+import json
+from math import fsum, log2
+import re
+import struct
+import sys
+from typing import BinaryIO
+
+
+MAX_BYTES = 1 << 20
+MAX_SECTIONS = 96
+MAX_COMMANDS = 128
+Spans = list[tuple[int, int, int]]  # offset, size, section ordinal
+PIN = re.compile(r"[a-f0-9]{64}")
+MACH = {
+    b"\xce\xfa\xed\xfe": ("<", 32), b"\xfe\xed\xfa\xce": (">", 32),
+    b"\xcf\xfa\xed\xfe": ("<", 64), b"\xfe\xed\xfa\xcf": (">", 64),
+}
+FAT = (b"\xca\xfe\xba\xbe", b"\xbe\xba\xfe\xca",
+       b"\xca\xfe\xba\xbf", b"\xbf\xba\xfe\xca")
+
+
+class Rejected(ValueError):
+    """Fixed reason codes only. Do not copy fixture content into diagnostics."""
+
+
+def require(condition: object, reason: str) -> None:
+    if not condition:
+        raise Rejected(reason)
+
+
+def check_size(data: bytes) -> None:
+    require(type(data) is bytes, "BYTES_REQUIRED")
+    require(0 < len(data) <= MAX_BYTES, "INPUT_SIZE")
+
+
+def profile(data: bytes) -> dict[str, int | float | bool]:
+    n = len(data)
+    bits = fsum((c / n) * log2(n / c) for c in Counter(data).values())
+    return {"size": n, "entropy_bits": round(bits, 6),
+            "high_entropy": n >= 256 and bits >= 7.5}
+
+
+def elf(data: bytes) -> Spans:
+    require(len(data) >= 16 and data[4] in (1, 2) and data[5] in (1, 2), "ELF_IDENT")
+    wide = data[4] == 2
+    order = "<" if data[5] == 1 else ">"
+    header, entry, word = (64, 64, "Q") if wide else (52, 40, "I")
+    require(len(data) >= header and data[6] == 1 and
+            struct.unpack_from(order + "I", data, 20)[0] == 1, "ELF_HEADER")
+    table = struct.unpack_from(order + word, data, 40 if wide else 32)[0]
+    hsize, _, _, stride, count, names = struct.unpack_from(order + "6H", data, header - 12)
+    require(hsize == header, "ELF_HEADER_SIZE")
+    if not count:
+        require(table == names == 0, "ELF_EXTENDED_OR_INVALID")
+        return []
+    end = table + count * stride
+    require(count <= MAX_SECTIONS and stride == entry and names < count and
+            header <= table and end <= len(data), "ELF_TABLE")
+    spans = []
+    for i in range(count):
+        pos = table + i * stride
+        kind = struct.unpack_from(order + "I", data, pos + 4)[0]
+        if kind in (0, 8):  # NULL and NOBITS have no bytes to measure.
+            continue
+        off, size = struct.unpack_from(order + word * 2, data, pos + (24 if wide else 16))
+        if size:
+            require(off >= header and (off >= end or off + size <= table), "ELF_METADATA")
+            spans.append((off, size, i))
+    return spans
+
+
+def pe(data: bytes) -> Spans:
+    require(len(data) >= 64, "DOS_HEADER")
+    pos = struct.unpack_from("<I", data, 60)[0]
+    require(64 <= pos <= len(data) - 24 and data[pos:pos + 4] == b"PE\0\0", "PE_SIGNATURE")
+    count, opt = struct.unpack_from("<H12xH", data, pos + 6)
+    table = pos + 24 + opt
+    end = table + 40 * count
+    require(0 < count <= MAX_SECTIONS and opt >= 2 and end <= len(data), "PE_TABLE")
+    magic = struct.unpack_from("<H", data, pos + 24)[0]
+    require((magic == 0x10B and opt >= 96) or (magic == 0x20B and opt >= 112), "PE_OPTIONAL")
+    spans = []
+    for i in range(count):
+        size, off = struct.unpack_from("<II", data, table + i * 40 + 16)
+        if size:
+            require(off >= end, "PE_METADATA")
+            spans.append((off, size, i))
+    return spans
+
+
+def macho(data: bytes) -> Spans:
+    order, bits = MACH[data[:4]]
+    wide = bits == 64
+    pos, segment, base, stride = (32, 25, 72, 80) if wide else (28, 1, 56, 68)
+    require(len(data) >= pos, "MACH_HEADER")
+    count, length = struct.unpack_from(order + "II", data, 16)
+    end = pos + length
+    require(count <= MAX_COMMANDS and end <= len(data), "MACH_TABLE")
+    spans = []
+    sections = 0
+    for _ in range(count):
+        require(pos + 8 <= end, "MACH_COMMAND")
+        cmd, step = struct.unpack_from(order + "II", data, pos)
+        require(8 <= step <= end - pos and step % (bits // 8) == 0, "MACH_STEP")
+        if cmd in (1, 25):
+            require(cmd == segment and step >= base, "MACH_SEGMENT")
+            n = struct.unpack_from(order + "I", data, pos + base - 8)[0]
+            require(sections + n <= MAX_SECTIONS and step == base + n * stride, "MACH_SECTIONS")
+            for j in range(n):
+                p = pos + base + j * stride
+                size, off = struct.unpack_from(order + ("QI" if wide else "II"),
+                                               data, p + (40 if wide else 36))
+                flags = struct.unpack_from(order + "I", data, p + (64 if wide else 56))[0]
+                if size and flags & 0xFF not in (1, 12, 18):  # Exclude zero-fill.
+                    require(off >= end, "MACH_METADATA")
+                    spans.append((off, size, sections + j))
+            sections += n
+        pos += step
+    require(pos == end, "MACH_LENGTH")
+    return spans
+
+
+def layout(data: bytes) -> tuple[str, Spans]:
+    signature = data[:4]
+    if signature == b"\x7fELF":
+        return "ELF", elf(data)
+    if signature in MACH:
+        return "Mach-O", macho(data)
+    if signature in FAT:
+        raise Rejected("UNSUPPORTED_FAT_OR_AMBIGUOUS_MAGIC")
+    if data.startswith(b"MZ"):
+        return "PE", pe(data)
+    return "RAW", []
+
+
+def scan_bytes(data: bytes, expected_sha256: str) -> dict[str, object]:
+    """The caller supplies the synthetic fixture pin. A match does not prove origin."""
+    check_size(data)
+    digest = sha256(data).hexdigest()
+    require(type(expected_sha256) is str and digest == expected_sha256, "PIN_MISMATCH")
+    fmt, spans = layout(data)
+    sections = []
+    previous_end = 0
+    for offset, size, index in sorted(spans):
+        end = offset + size
+        require(previous_end <= offset and end <= len(data), "SECTION_BOUNDS_OR_OVERLAP")
+        span = data[offset:end]
+        sections.append({"index": index, "offset": offset, "sha256": sha256(span).hexdigest(),
+                         **profile(span)})
+        previous_end = end
+    return {"schema": "hermes-re-triage-v1", "status": "STATIC_ONLY",
+            "evidence_class": "FIXTURE", "execution_authorized": False,
+            "release_authorized": False, "PROPOSED_ONLY_PUBLISH": "HELD",
+            "sha256": digest, "format": fmt, **profile(data), "sections": sections}
+
+
+def main(argv: list[str], source: BinaryIO) -> int:
+    try:
+        require(len(argv) == 2 and argv[0] == "--synthetic-sha256" and
+                type(argv[1]) is str and PIN.fullmatch(argv[1]), "EXPECTED_SYNTHETIC_SHA256")
+        report = scan_bytes(source.read(MAX_BYTES + 1), argv[1])
+    except (Rejected, OSError) as exc:
+        reason = str(exc) if isinstance(exc, Rejected) else "READ_ERROR"
+        print(json.dumps({"status": "REJECTED", "STOP": 1, "FIRST_FAIL": reason}))
+        return 2
+    print(json.dumps(report, sort_keys=True, separators=(",", ":")))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:], sys.stdin.buffer))

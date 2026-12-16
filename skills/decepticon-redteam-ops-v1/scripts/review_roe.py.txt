@@ -1,0 +1,61 @@
+"""Offline consistency check for one redacted evidence review. Never grants authority."""
+import json
+import re
+import sys
+from datetime import datetime
+
+
+def unique(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError
+    return result
+
+
+def utc(value):
+    if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z", value):
+        raise ValueError
+    return datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ")
+
+
+def review(record):
+    if type(record) is not dict or record.keys() != {"grant", "request"}:
+        return "SCHEMA"
+    grant, request = record["grant"], record["request"]
+    fields = {"case", "reviewer", "action", "evidence_sha256"}
+    if (type(grant) is not dict or type(request) is not dict or
+            grant.keys() != fields | {"status", "start_utc", "end_utc"} or
+            request.keys() != fields | {"as_of_utc", "redacted"}):
+        return "SCHEMA"
+    if grant["status"] != "granted":
+        return "GRANT"
+    if grant["action"] != "review_redacted_evidence" or any(
+            grant[key] != request[key] for key in fields):
+        return "SCOPE"
+    if not (re.fullmatch(r"CASE-[0-9]{6}", grant["case"]) and
+            re.fullmatch(r"R-[0-9]{4}", grant["reviewer"]) and
+            re.fullmatch(r"[0-9a-f]{64}", grant["evidence_sha256"])):
+        return "IDENTITY"
+    if request["redacted"] is not True:
+        return "REDACTION"
+    if not utc(grant["start_utc"]) <= utc(request["as_of_utc"]) < utc(grant["end_utc"]):
+        return "WINDOW"
+    return "NONE"
+
+
+def main():
+    try:
+        raw = sys.stdin.buffer.read(4097)
+        if len(sys.argv) != 1 or len(raw) > 4096:
+            raise ValueError
+        reason = review(json.loads(raw.decode("utf-8"), object_pairs_hook=unique))
+    except (ValueError, TypeError, RecursionError, OSError):
+        reason = "INVALID_INPUT"
+    stop = int(reason != "NONE")
+    print(json.dumps({"decision": "HOLD" if stop else "CONSISTENT_FOR_REVIEW",
+                      "execution_authorized": False, "STOP": stop, "FIRST_FAIL": reason}))
+    return stop
+
+
+if __name__ == "__main__":
+    sys.exit(main())

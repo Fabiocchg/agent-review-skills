@@ -1,0 +1,232 @@
+"""Synthetic fixtures only. Run this file directly under isolated Python."""
+from contextlib import redirect_stdout
+import importlib.util
+from io import BytesIO, StringIO
+import json
+from pathlib import Path
+import sys
+import unittest
+
+
+spec = importlib.util.spec_from_file_location(
+    "roe_scope_guard_r1", Path(__file__).with_name("tool.py"))
+guard = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(guard)
+
+START = "2026-12-15T10:00:00Z"
+END = "2026-12-15T11:00:00Z"
+NOW = "2026-12-15T10:30:00Z"
+
+
+def fixture_input():
+    return ["--as-of-utc", NOW], Path(__file__).with_name("fixture.json").read_bytes()
+
+
+def invoke(args, source):
+    out = StringIO()
+    with redirect_stdout(out):
+        code = guard.main(args, source)
+    return code, json.loads(out.getvalue())
+
+
+class GuardTests(unittest.TestCase):
+    def test_pinned_fixture(self):
+        args, raw = fixture_input()
+        self.assertEqual(json.loads(raw), {"roe": self.roe, "request": self.case})
+        self.assertEqual(invoke(args, BytesIO(raw)), (0, self.check()))
+        self.assertEqual(invoke(["--as-of-utc", END], BytesIO(raw)),
+                         (2, {"decision": "DENIED", "FIRST_FAIL": "WINDOW", "STOP": 1}))
+
+    def test_cli_rejects_bad_envelopes_and_overrides(self):
+        args, raw = fixture_input()
+        for data, reason in [
+            (raw.replace(b'"roe":', b'"roe":null,"roe":'), "DUPLICATE_KEY"),
+            (raw.replace(b'"approved":', b'"approved":false,"approved":'), "DUPLICATE_KEY"),
+            (raw.replace(b'"roe":', b'"override":"untrusted","roe":'), "SCHEMA"),
+            (raw.replace(b"synthetic-lab", b"untrusted"), "AUTHORITY"),
+            (raw.replace(b"[IPv4 omitted]", b"outside.invalid"), "TARGET"),
+            (raw.replace(b"5001", b"4999"), "PORTS"),
+            (raw + raw, "BAD_JSON"), (b"\xff", "BAD_JSON"), (b"[]", "SCHEMA"),
+            (b"[" * 1500, "BAD_JSON"), (b"", "SIZE"),
+        ]:
+            with self.subTest(reason=reason):
+                self.assertEqual(invoke(args, BytesIO(data)),
+                                 (2, {"decision": "DENIED", "FIRST_FAIL": reason, "STOP": 1}))
+
+    def test_cli_requires_independent_clock_and_limits_input(self):
+        args, raw = fixture_input()
+        for bad in ([], [NOW], args + ["--run"], ["--as-of-utc", "now"]):
+            stream = BytesIO(raw)
+            self.assertEqual(invoke(bad, stream)[0], 2)
+            self.assertEqual(stream.tell(), 0)
+        exact = raw.ljust(guard.LIMIT)
+        self.assertEqual(invoke(args, BytesIO(exact)), (0, self.check()))
+        stream = BytesIO(exact + b"  ")
+        self.assertEqual(invoke(args, stream)[1]["FIRST_FAIL"], "SIZE")
+        self.assertEqual(stream.tell(), guard.LIMIT + 1)
+
+    def test_cli_io_failure_is_redacted(self):
+        class Broken:
+            def read(self, n):
+                raise OSError("untrusted detail")
+        self.assertEqual(invoke(["--as-of-utc", NOW], Broken()),
+                         (2, {"decision": "DENIED", "FIRST_FAIL": "READ_ERROR", "STOP": 1}))
+
+    def setUp(self):
+        self.roe = dict(approved=True, owner="synthetic-lab", review="api-controls",
+                        target="[IPv4 omitted]/30", port_start=5000, port_end=5007,
+                        rate_per_second=3, start_utc=START, end_utc=END)
+        self.case = dict(review="api-controls", target="[IPv4 omitted]",
+                         port_start=5001, port_end=5002, rate_per_second=2)
+
+    def check(self, roe=None, case=None, clock=NOW):
+        return guard.preview(self.roe if roe is None else roe,
+                             self.case if case is None else case, as_of_utc=clock)
+
+    def denied(self, code, **changes):
+        with self.assertRaises(guard.ScopeDenied) as failure:
+            self.check(**changes)
+        self.assertEqual(failure.exception.args, (code,))
+
+    def test_only_inert_summary_and_no_input_changes(self):
+        before = self.roe.copy(), self.case.copy()
+        summary = self.check()
+        self.assertEqual(summary, {"decision": "PREVIEW_ONLY", "review": "api-controls",
+                                   "target_count": 1, "port_count": 2, "rate_per_second": 2,
+                                   "execution_authorized": False, "release_authorized": False,
+                                   "evidence_class": "FIXTURE", "PROPOSED_ONLY_PUBLISH": "HELD"})
+        self.assertIs(summary["execution_authorized"], False)
+        self.assertIs(summary["release_authorized"], False)
+        self.assertEqual((self.roe, self.case), before)
+
+    def test_entire_cidr_must_fit(self):
+        self.assertEqual(self.check(case=dict(self.case, target="[IPv4 omitted]/31"))["target_count"], 2)
+        narrow = dict(self.roe, target="[IPv4 omitted]/31")
+        self.assertEqual(self.check(roe=narrow)["target_count"], 1)
+        for wider in ("[IPv4 omitted]/30", "[IPv4 omitted]/31", "[IPv4 omitted]"):
+            self.denied("SCOPE", roe=narrow, case=dict(self.case, target=wider))
+
+    def test_single_address_never_grants_adjacent_address(self):
+        narrow = dict(self.roe, target="[IPv4 omitted]")
+        self.assertEqual(self.check(roe=narrow, case=dict(self.case, target="[IPv4 omitted]/32"))["target_count"], 1)
+        self.denied("SCOPE", roe=narrow, case=dict(self.case, target="[IPv4 omitted]"))
+
+    def test_ipv6_scope_and_family_separation(self):
+        v6 = dict(self.roe, target="2001:db8:6::/126")
+        for value, count in (("2001:db8:6::1", 1), ("2001:db8:6::2/127", 2)):
+            case = dict(self.case, target=value)
+            self.assertEqual(self.check(roe=v6, case=case)["target_count"], count)
+            self.denied("SCOPE", case=case)
+        self.denied("SCOPE", roe=v6)
+
+    def test_exact_hostnames_without_resolution_or_aliases(self):
+        host = "api.lab.invalid"
+        roe = dict(self.roe, target=host)
+        case = dict(self.case, target=host)
+        self.assertEqual(self.check(roe=roe, case=case)["target_count"], 1)
+        self.denied("SCOPE", roe=roe, case=dict(case, target="ui.lab.invalid"))
+        self.denied("SCOPE", roe=roe)
+        self.denied("SCOPE", case=case)
+
+    def test_public_ranges_and_unlisted_targets_even_if_self_approved(self):
+        for target in ("*", "*.lab.invalid", "[IPv4 omitted]/0", "[IPv4 omitted]/1", "::/0", "2000::/3",
+                       "[IPv4 omitted]/23", "[IPv4 omitted]/29", "[IPv4 omitted]/24", "[IPv4 omitted]",
+                       "::1", "fe80::/10", "fc00::/7", "::ffff:[IPv4 omitted]",
+                       "2001:db8:6::/125", "api.lab.invalid.example", "lab.invalid",
+                       "vendor.example", "other.lab.invalid", "API.lab.invalid",
+                       "api.lab.invalid.", "localhost", "api.lab.invalid:5000"):
+            with self.subTest(target=target):
+                case = dict(self.case, target=target)
+                self.denied("TARGET", case=case)
+                self.denied("TARGET", roe=dict(self.roe, target=target), case=case)
+
+    def test_noncanonical_ip_and_cidr_forms(self):
+        for bad in ("[IPv4 omitted]/30", "[IPv4 omitted]", "[IPv4 omitted]/030",
+                    "[IPv4 omitted]/33", "[IPv4 omitted]/", "[IPv4 omitted] ",
+                    "2001:db8:6::1%lab", "2001:0db8:6::1", "2001:db8:6::/129"):
+            self.denied("TARGET", case=dict(self.case, target=bad))
+
+    def test_metacharacters_and_controls_never_reach_preview(self):
+        for char in ";|&$" + chr(96) + "()<>\\\"' *?\t\n\r\x00\u200b":
+            for key, code in (("target", "TARGET"), ("review", "REVIEW")):
+                bad = self.case[key] + char
+                self.denied(code, case=dict(self.case, **{key: bad}))
+                self.denied(code, roe=dict(self.roe, **{key: bad}))
+
+    def test_approval_is_literal_and_owner_cannot_be_substituted(self):
+        for value in (False, 1, "true", None):
+            self.denied("AUTHORITY", roe=dict(self.roe, approved=value))
+        for value in ("third-party", "*", "synthetic-lab\n", False):
+            self.denied("AUTHORITY", roe=dict(self.roe, owner=value))
+
+    def test_review_must_be_named_and_bound_to_grant(self):
+        for review in ("appsec-controls", "template-lint"):
+            case = dict(self.case, review=review)
+            self.assertEqual(self.check(roe=dict(self.roe, review=review), case=case)["review"], review)
+            self.denied("REVIEW", case=case)
+        for review in ("*", "", "run", [], 1):
+            self.denied("REVIEW", roe=dict(self.roe, review=review), case=dict(self.case, review=review))
+
+    def test_port_endpoints_and_max_width(self):
+        for low, high in ((1, 16), (65535, 65535)):
+            limits = dict(port_start=low, port_end=high)
+            result = self.check(roe=dict(self.roe, **limits), case=dict(self.case, **limits))
+            self.assertEqual(result["port_count"], high - low + 1)
+        for low, high in ((0, 1), (10, 9), (65535, 65536), (1, 17), (True, 2), (1, 2.0), ("1", 1)):
+            limits = dict(port_start=low, port_end=high)
+            self.denied("PORTS", roe=dict(self.roe, **limits))
+            self.denied("PORTS", case=dict(self.case, **limits))
+        for low, high in ((4999, 5000), (5007, 5008), (4999, 5008)):
+            self.denied("PORTS", case=dict(self.case, port_start=low, port_end=high))
+
+    def test_positive_integer_rate_and_both_limits(self):
+        for value in (1, 3, 5):
+            self.assertEqual(self.check(roe=dict(self.roe, rate_per_second=5),
+                                        case=dict(self.case, rate_per_second=value))["rate_per_second"], value)
+        for value in (0, -1, 6, True, 2.0, "2", None):
+            self.denied("RATE", roe=dict(self.roe, rate_per_second=value))
+            self.denied("RATE", case=dict(self.case, rate_per_second=value))
+        self.denied("RATE", case=dict(self.case, rate_per_second=4))
+
+    def test_half_open_window_and_expiry(self):
+        for clock in (START, "2026-12-15T10:59:59Z"):
+            self.assertEqual(self.check(clock=clock)["decision"], "PREVIEW_ONLY")
+        for clock in ("2026-12-15T09:59:59Z", END, "2026-12-16T10:30:00Z"):
+            self.denied("WINDOW", clock=clock)
+        for end in (START, "2026-12-15T09:00:00Z", "2026-12-15T11:00:01Z"):
+            self.denied("WINDOW", roe=dict(self.roe, end_utc=end))
+
+    def test_strict_utc_clock_and_grant_times(self):
+        for value in (NOW[:-1], NOW[:-1] + "+00:00", NOW + "\n", "2026-02-29T10:00:00Z",
+                      "2026-12-15T10:30:60Z", "2026-12-15 10:30:00Z", None, 1):
+            self.denied("TIME", clock=value)
+            for key in ("start_utc", "end_utc"):
+                self.denied("TIME", roe=dict(self.roe, **{key: value}))
+
+    def test_closed_records_no_override_or_missing_field(self):
+        for name, record in (("roe", self.roe), ("case", self.case)):
+            for key in record:
+                self.denied("SCHEMA", **{name: {k: v for k, v in record.items() if k != key}})
+            for value in ([], "", {}, dict(record, command=""), dict(record, as_of_utc=NOW),
+                          dict(record, execution_authorized=True)):
+                self.denied("SCHEMA", **{name: value})
+
+    def test_bad_target_types_and_lengths(self):
+        for value in (None, 0, True, [], {}, b"api.lab.invalid", "", "a" * 10000):
+            self.denied("TARGET", case=dict(self.case, target=value))
+            self.denied("TARGET", roe=dict(self.roe, target=value))
+
+
+if __name__ == "__main__":
+    suite = unittest.defaultTestLoader.loadTestsFromModule(sys.modules[__name__])
+    expected = suite.countTestCases()
+    result = unittest.TestResult()
+    suite.run(result)
+    for case, detail in result.failures + result.errors + result.skipped:
+        print(case, detail, file=sys.stderr)
+    print(f"TESTS={result.testsRun} FAILURES={len(result.failures)} "
+          f"ERRORS={len(result.errors)} SKIPS={len(result.skipped)}")
+    if (not expected or result.testsRun != expected or not result.wasSuccessful()
+            or result.skipped or result.expectedFailures):
+        sys.exit("STOP=1 FIRST_FAIL=TESTS")
+    print("PASS STOP=0 FIRST_FAIL=NONE")

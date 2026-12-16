@@ -1,0 +1,57 @@
+"""Summarize already sanitized local receipts. No storage or agent calls."""
+import hashlib
+import json
+import re
+import sys
+
+AGENTS = ("antigravity", "claude", "codex", "hermes")
+OUTCOMES = ("pass", "fail", "unknown")
+
+
+def unique(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError
+    return result
+
+
+def summarize(rows):
+    if type(rows) is not list or not 1 <= len(rows) <= 64:
+        raise ValueError
+    by_run = {}
+    outcomes = {}
+    for row in rows:
+        if type(row) is not dict or row.keys() != {"agent", "run", "receipt_sha256", "outcome"}:
+            raise ValueError
+        agent, run = row["agent"], row["run"]
+        digest, outcome = row["receipt_sha256"], row["outcome"]
+        if (agent not in AGENTS or type(run) is not int or not 1 <= run <= 999999 or
+                not re.fullmatch("[0-9a-f]{64}", digest) or outcome not in OUTCOMES):
+            raise ValueError
+        if by_run.setdefault((agent, run), row) != row:
+            return "RUN_CONFLICT", {}
+        outcomes.setdefault(digest, set()).add(outcome)
+    records = [by_run[key] for key in sorted(by_run)]
+    canonical = json.dumps(records, sort_keys=True, separators=(",", ":")).encode("ascii")
+    conflicts = sorted(key for key, values in outcomes.items() if len(values) > 1)
+    result = {"records": records, "duplicates": len(rows) - len(records),
+              "conflicting_receipts": conflicts, "records_sha256": hashlib.sha256(canonical).hexdigest()}
+    return ("OUTCOME_CONFLICT" if conflicts else "NONE"), result
+
+
+def main():
+    try:
+        raw = sys.stdin.buffer.read(16385)
+        if len(sys.argv) != 1 or len(raw) > 16384:
+            raise ValueError
+        reason, result = summarize(json.loads(raw.decode("utf-8"), object_pairs_hook=unique))
+    except (ValueError, TypeError, RecursionError, OSError):
+        reason, result = "INVALID_INPUT", {}
+    stop = int(reason != "NONE")
+    print(json.dumps(dict(result, decision="HOLD" if stop else "LOCAL_PROVENANCE_ONLY",
+                          STOP=stop, FIRST_FAIL=reason), sort_keys=True))
+    return stop
+
+
+if __name__ == "__main__":
+    sys.exit(main())

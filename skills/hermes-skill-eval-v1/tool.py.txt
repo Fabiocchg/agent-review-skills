@@ -1,0 +1,207 @@
+"""Evaluate pinned synthetic W103-T7 receipts. No ledger, skill or transcript I/O.
+
+The caller supplies seal digests and baseline separately. The strongest
+outcome is HOLD with an inert suggestion for independent human review.
+"""
+import hashlib
+import json
+import re
+import sys
+from typing import Any, BinaryIO
+
+
+HOLDS = (
+    "STEP8_MERGE", "GIT_PUSH", "C5_APPLY", "C3_LIVE_LP13", "C3_LIVE_LP14",
+    "K4_INTEGRATED_REPLAY", "K4_ACTIVATION_CUTOVER_ACK", "LIVE_TRADING",
+    "BROKER_ACTIVATION", "N8N_ACTIVATION", "N8N_UPGRADE", "REAL_VAULT_WRITES",
+    "FOUR_RL_PROPOSALS", "CLOUDFLARE_MUTATIONS", "PROPOSED_ONLY_PUBLISH",
+    "prop_36f891572052d658", "prop_69a53b390bc0c18f",
+    "prop_6be95221935f9cb7", "prop_7f0c1cca58a88b52",
+)
+SKILLS = (
+    "hermes-wave-review", "codebase-design", "domain-modeling",
+    "frontend-ui-engineering", "make-interfaces-feel-better",
+    "master-agent-routing", "performance-optimization", "redesign-skill",
+    "research", "skill-routing", "taste-skill",
+)
+# Tie order is deliberate. Only one lesson may enter a review cycle.
+LESSONS = {
+    "leak_hits": "Scan the complete sealed output including its manifest. Stop on any hit or missing scan.",
+    "mutants_survived": "Require each negative control to fail for its expected reason. Stop if any mutant survives.",
+    "lint_errors": "Lint the exact final artifact in every required parser. Stop on any missing or failing check.",
+}
+COUNTS = ("tests", "failures", "errors", "skips", *LESSONS)
+LIMIT = 1024 * 1024
+HEX = r"(?!0{64})[0-9a-f]{64}"
+
+
+class Rejected(ValueError):
+    """Fixed codes only. Do not copy untrusted material to output."""
+
+
+def require(condition: object, code: str) -> None:
+    if not condition:
+        raise Rejected(code)
+
+
+def canonical(value: object) -> str:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
+def digest(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def decode(raw: str) -> Any:
+    def unique(pairs: list[tuple[str, object]]) -> dict[str, object]:
+        obj = dict(pairs)
+        require(len(obj) == len(pairs), "DUPLICATE_KEY")
+        return obj
+
+    try:
+        return json.loads(raw, object_pairs_hook=unique)
+    except Rejected:
+        raise
+    except (ValueError, RecursionError):
+        raise Rejected("BAD_JSON") from None
+
+
+def pin(value: object) -> bool:
+    return type(value) is str and re.fullmatch(HEX, value) is not None
+
+
+def verify(bundle: dict[str, str], remaining: set[str]) -> tuple[str, str]:
+    require(type(bundle) is dict and bundle.keys() == {"pins.sha256", "receipt.json"}
+            and all(type(v) is str for v in bundle.values()), "BUNDLE")
+    manifest, body = bundle["pins.sha256"], bundle["receipt.json"]
+    seal = digest(manifest)
+    require(seal in remaining, "UNTRUSTED_OR_REPLAYED_SEAL")
+    remaining.remove(seal)
+    require(manifest == digest(body) + "  receipt.json\n", "MEMBER_DIGEST")
+    return seal, body
+
+
+def count(n: int) -> int:
+    require(type(n) is int and 0 <= n <= 10**9, "COUNT")
+    return n
+
+
+def receipt(text: str, skill: str, baseline: str) -> tuple[dict[str, int], str, str]:
+    obj = decode(text)
+    require(type(obj) is dict and obj.keys() == {
+        "version", "skill_id", "skill_sha256", "skill_loaded", "transcript_sha256",
+        "failure_class", "holds", "released_holds", "release_authorized",
+        "auto_promote", "DELETE_AUTHORIZED", *COUNTS,
+    } and obj["version"] == "skill-receipt-r1", "RECEIPT_SCHEMA")
+    require(obj["holds"] == dict.fromkeys(HOLDS, "HELD") and obj["released_holds"] == []
+            and obj["release_authorized"] is False and obj["auto_promote"] is False
+            and count(obj["DELETE_AUTHORIZED"]) == 0, "HOLD_BREACH")
+    require(obj["skill_id"] == skill and obj["skill_sha256"] == baseline
+            and obj["skill_loaded"] is True, "STALE_OR_UNATTRIBUTED")
+    require(pin(obj["transcript_sha256"]), "TRANSCRIPT")
+    require(obj["failure_class"] in ("SKILL_DEFECT", "NOT_A_SKILL_DEFECT"), "CLASS")
+    counts = {k: count(obj[k]) for k in COUNTS}
+    if obj["failure_class"] == "SKILL_DEFECT":
+        require(sum(counts[k] > 0 for k in LESSONS) == 1, "AMBIGUOUS_DEFECT")
+    return counts, obj["transcript_sha256"], obj["failure_class"]
+
+
+def _draft(skill: str, baseline: str, mode: str,
+           evidence: list[dict[str, str]]) -> dict[str, object]:
+    """A fixed text addition for independent review, never a command or a live diff."""
+    return {
+        "state": "PROPOSED_ONLY", "PROPOSED_ONLY_PUBLISH": "HELD",
+        "release_authorized": False, "released_holds": [], "auto_promote": False,
+        "promotion_authorized": False, "owner_approval_required": True,
+        "skill_id": skill, "baseline_sha256": baseline, "mode": mode,
+        "evidence_class": "FIXTURE", "DELETE_AUTHORIZED": 0,
+        "proposed_addition": {"file": "SKILL.md", "line": "- " + LESSONS[mode]},
+        "evidence": evidence,
+        "markdown": "\n".join((
+            "## Requested Action", "Review one proposed addition in quarantine.",
+            LESSONS[mode],
+            "## Files Affected", skill + "/SKILL.md (logical target only)",
+            "## Reason", f"{len(evidence)} distinct attributed runs reported {mode}.",
+            "## Risk", "A broad guard can block valid work. Replay the incident and negative cases.",
+            "## Rollback Plan", "Keep the pinned baseline and reject the draft on any regression.",
+            "## Exact Commands Needed", "None. Review only. No execution or publication is authorized.",
+        )),
+    }
+
+
+def evaluate(raw: bytes, *, seals: list[str] | tuple[str, ...], proposed_only_publish: str,
+             skill_id: str, baseline_sha256: str) -> dict[str, object]:
+    """Return one deterministic HOLD packet. No partial results on rejection."""
+    require(type(proposed_only_publish) is str and proposed_only_publish == "HELD", "PUBLISH_HOLD")
+    require(type(raw) is bytes and 0 < len(raw) <= LIMIT, "SIZE")
+    require(type(seals) in (tuple, list) and 1 <= len(seals) <= 128 and all(map(pin, seals)), "PINS")
+    remaining = set(seals)
+    require(len(remaining) == len(seals), "DUPLICATE_SEAL")
+    require(type(skill_id) is str and skill_id in SKILLS and pin(baseline_sha256), "SCOPE")
+    try:
+        history = decode(raw.decode("utf-8"))
+        require(type(history) is list and len(history) == len(seals), "COVERAGE")
+        verified = sorted(verify(bundle, remaining) for bundle in history)
+    except UnicodeError:
+        raise Rejected("ENCODING") from None
+    rows: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for seal, body in verified:
+        counts, identity, cause = receipt(body, skill_id, baseline_sha256)
+        require(identity not in seen, "DUPLICATE_OBSERVATION")
+        seen.add(identity)
+        require(counts["tests"] > 0 and counts["skips"] == 0
+                and counts["failures"] + counts["errors"] <= counts["tests"], "UNSCORED")
+        rows.append({"seal_sha256": seal, "member": "receipt.json", "member_sha256": digest(body),
+                     "observation_sha256": identity, "failure_class": cause, "metrics": counts})
+
+    metrics = [row["metrics"] for row in rows]
+    modes, eligible = {}, {}
+    for key in LESSONS:
+        measured = [m[key] for m in metrics]
+        hits = [n for n in measured if n > 0]
+        eligible[key] = [{k: v for k, v in row.items() if k != "metrics"} for row in rows
+                         if row["failure_class"] == "SKILL_DEFECT" and row["metrics"][key] > 0]
+        modes[key] = {"observed_runs": len(measured), "affected_runs": len(hits),
+                      "total": sum(hits),
+                      "recurring": len(hits) >= 2,
+                      "defect_runs": len(eligible[key])}
+    selected = max(LESSONS, key=lambda k: len(eligible[k]))
+    proposal = None
+    if len(eligible[selected]) >= 2:
+        proposal = _draft(skill_id, baseline_sha256, selected, eligible[selected])
+    tests = sum(m["tests"] for m in metrics)
+    clean = sum(not any(m[k] for k in ("failures", "errors", *LESSONS)) for m in metrics)
+    return {
+        "version": "hermes-skill-eval-v1", "state": "HOLD", "evidence_class": "FIXTURE",
+        "skill_id": skill_id, "baseline_sha256": baseline_sha256,
+        "observations": rows, "runs": len(rows), "tests": tests, "modes": modes,
+        "clean_runs": clean,
+        "effectiveness_bp": 10000 * clean // len(rows),
+        "proposal": proposal, "proposal_sha256": digest(canonical(proposal)) if proposal else None,
+        "PROPOSED_ONLY_PUBLISH": "HELD", "holds": dict.fromkeys(HOLDS, "HELD"),
+        "auto_promote": False, "release_authorized": False, "released_holds": [],
+        "promotion_authorized": False, "DELETE_AUTHORIZED": 0, "NETWORK_CALLS": 0,
+        "execution_authorized": False, "live_skill_mutation_performed": False,
+        "candidate_code_executed": False,
+        "safety_gate": "GATE_NOT_RUN", "leak_gate": "GATE_NOT_RUN",
+    }
+
+
+def main(args: list[str], stdin: BinaryIO) -> int:
+    """Pass HELD, a skill, a baseline and trusted seals. Send the JSON array on stdin."""
+    try:
+        require(4 <= len(args) <= 131, "ARGUMENTS")
+        policy, skill, baseline, *seals = args
+        result = evaluate(stdin.read(LIMIT + 1), seals=seals, proposed_only_publish=policy,
+                          skill_id=skill, baseline_sha256=baseline)
+    except (Rejected, OSError) as exc:
+        reason = str(exc) if isinstance(exc, Rejected) else "READ"
+        print(canonical({"state": "REJECT", "FIRST_FAIL": reason, "STOP": 1}))
+        return 2
+    print(canonical(result))
+    return 3  # HOLD. Even a perfect fixture score cannot pass a promotion gate.
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:], sys.stdin.buffer))

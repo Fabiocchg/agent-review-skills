@@ -1,0 +1,253 @@
+"""Synthetic, inert byte layouts only. Run directly under isolated CPython."""
+
+from contextlib import redirect_stdout
+from hashlib import sha256
+from importlib.util import module_from_spec, spec_from_file_location
+from io import BytesIO, StringIO
+import json
+from pathlib import Path
+from struct import pack
+import sys
+import unittest
+
+
+spec = spec_from_file_location("triage", Path(__file__).with_name("tool.py"))
+triage = module_from_spec(spec)
+spec.loader.exec_module(triage)  # Only the sibling scanner source, never fixture bytes.
+BLOCK = bytes(range(256))
+
+
+def elf(bits=64, order="<", payload=BLOCK, section_type=1):
+    wide = bits == 64
+    ident = b"\x7fELF" + bytes((2 if wide else 1, 1 if order == "<" else 2, 1)) + bytes(9)
+    h, s = (64, 64) if wide else (52, 40)
+    header = pack(order + ("16sHHIQQQI6H" if wide else "16sHH5I6H"),
+                  ident, 1, 0, 1, 0, 0, h + len(payload), 0, h, 0, 0, s, 2, 0)
+    section = pack(order + ("IIQQQQIIQQ" if wide else "10I"),
+                   0, section_type, 0, 0, h, len(payload), 0, 0, 1, 0)
+    return header + payload + bytes(s) + section
+
+
+def pe(bits=64, payload=BLOCK, count=1):
+    dos = b"MZ" + bytes(58) + pack("<I", 64)
+    opt = pack("<H", 0x20B if bits == 64 else 0x10B) + bytes(110 if bits == 64 else 94)
+    header = dos + b"PE\0\0" + pack("<HHIIIHH", 0, count, 0, 0, 0, len(opt), 0) + opt
+    section = pack("<8sIIIIIIHHI", b".fixture", 0, 0, len(payload),
+                   len(header) + count * 40, 0, 0, 0, 0, 0)
+    return header + section * count + payload
+
+
+def mach(bits=64, order="<", payload=BLOCK, flags=0):
+    wide = bits == 64
+    word = "Q" if wide else "I"
+    magic = 0xFEEDFACF if wide else 0xFEEDFACE
+    step = 152 if wide else 124
+    header = pack(order + "7I", magic, 0, 0, 1, 1, step, 0) + bytes(4 if wide else 0)
+    off = len(header) + step
+    segment = pack(order + "II16s4" + word + "4I", 25 if wide else 1,
+                   step, b"fixture", 0, 0, off, len(payload), 0, 0, 1, 0)
+    section = pack(order + "16s16s2" + word + "7I", b"data", b"fixture",
+                   0, len(payload), off, 0, 0, 0, flags, 0, 0) + bytes(4 if wide else 0)
+    return header + segment + section + payload
+
+
+def fixtures():
+    for bits in (32, 64):
+        for order in ("<", ">"):
+            yield "ELF", elf(bits, order), 64 if bits == 64 else 52
+            yield "Mach-O", mach(bits, order), 184 if bits == 64 else 152
+        yield "PE", pe(bits), 240 if bits == 64 else 224
+
+
+def scan(data):
+    return triage.scan_bytes(data, sha256(data).hexdigest())
+
+
+def invoke(stream, args):
+    out = StringIO()
+    with redirect_stdout(out):
+        code = triage.main(args, stream)
+    return code, out.getvalue()
+
+
+def cli(data):
+    return invoke(BytesIO(data), ["--synthetic-sha256", sha256(data).hexdigest()])
+
+
+def fixture_input():
+    item = json.loads(Path(__file__).with_name("fixture.json").read_bytes())
+    return ["--synthetic-sha256", item["sha256"]], bytes.fromhex(item["input_hex"])
+
+
+class LayoutTests(unittest.TestCase):
+    def test_pinned_fixture(self):
+        args, data = fixture_input()
+        self.assertEqual(data, elf(32, payload=b"ABCDADEF"))
+        code, output = invoke(BytesIO(data), args)
+        self.assertEqual(code, 0)
+        report = json.loads(output)
+        self.assertEqual(report["format"], "ELF")
+        self.assertEqual(report["sha256"], args[1])
+        self.assertEqual(report["size"], 140)
+        self.assertEqual(report["sections"], [{
+            "index": 1, "offset": 52, "size": 8, "sha256": sha256(b"ABCDADEF").hexdigest(),
+            "entropy_bits": 2.5, "high_entropy": False,
+        }])
+        self.assertEqual(invoke(BytesIO(data + b"x"), args)[0], 2)
+
+    def test_formats_and_section_entropy(self):
+        for fmt, data, offset in fixtures():
+            with self.subTest(fmt=fmt, magic=data[:6]):
+                before = sha256(data).hexdigest()
+                report = scan(data)
+                code, output = cli(data)
+                self.assertEqual(code, 0)
+                self.assertEqual(json.loads(output), report)
+                self.assertEqual(report["format"], fmt)
+                self.assertEqual(report["sha256"], before)
+                self.assertEqual(report["size"], len(data))
+                self.assertEqual(len(report["sections"]), 1)
+                row = report["sections"][0]
+                self.assertEqual((row["offset"], row["size"]), (offset, 256))
+                self.assertEqual(data[offset:offset + 256], BLOCK)
+                self.assertEqual(row["sha256"], sha256(BLOCK).hexdigest())
+                self.assertEqual(row["entropy_bits"], 8.0)
+                self.assertTrue(row["high_entropy"])
+                self.assertEqual(sha256(data).hexdigest(), before)
+
+    def test_constant_and_short_sections(self):
+        self.assertEqual(scan(pe(payload=bytes(256)))["sections"][0]["entropy_bits"], 0)
+        self.assertFalse(scan(elf(payload=BLOCK[:-1]))["sections"][0]["high_entropy"])
+        self.assertTrue(scan(BLOCK)["high_entropy"])
+        self.assertFalse(scan(bytes(512))["high_entropy"])
+
+    def test_non_file_sections(self):
+        for data in (elf(section_type=8), mach(flags=1), mach(32, ">", flags=12),
+                     mach(flags=18), pe(payload=b"")):
+            self.assertEqual(scan(data)["sections"], [])
+
+    def test_truncation_at_every_byte_after_magic(self):
+        for fmt, data, _ in fixtures():
+            for n in range(2 if fmt == "PE" else 4, len(data)):
+                with self.assertRaises(triage.Rejected, msg=(fmt, n)):
+                    scan(data[:n])
+
+    def test_malformed_headers(self):
+        for data, reason in [
+            (b"MZ" + bytes(80), "PE_SIGNATURE"),
+            (b"MZ" + bytes(58) + b"\xff" * 4, "PE_SIGNATURE"),
+            (pe()[:64] + b"NOPE" + pe()[68:], "PE_SIGNATURE"),
+            (pe()[:88] + bytes(2) + pe()[90:], "PE_OPTIONAL"),
+            (b"\x7fELF" + bytes(60), "ELF_IDENT"),
+            (elf()[:40] + b"\xff" * 8 + elf()[48:], "ELF_TABLE"),
+            (mach()[:36] + bytes(4) + mach()[40:], "MACH_STEP"),
+            (mach()[:96] + b"\xff" * 4 + mach()[100:], "MACH_SECTIONS"),
+            (b"\xca\xfe\xba\xbe" + bytes(20), "UNSUPPORTED_FAT_OR_AMBIGUOUS_MAGIC"),
+        ]:
+            with self.assertRaisesRegex(triage.Rejected, "^" + reason + "$"):
+                scan(data)
+
+    def test_table_limits_and_overlap(self):
+        with self.assertRaisesRegex(triage.Rejected, "PE_TABLE"):
+            scan(pe(count=triage.MAX_SECTIONS + 1))
+        with self.assertRaisesRegex(triage.Rejected, "OVERLAP"):
+            scan(pe(count=2))
+        with self.assertRaisesRegex(triage.Rejected, "MACH_TABLE"):
+            scan(mach()[:16] + pack("<I", triage.MAX_COMMANDS + 1) + mach()[20:])
+        with self.assertRaisesRegex(triage.Rejected, "ELF_METADATA"):
+            scan(elf()[:-40] + bytes(8) + elf()[-32:])
+        with self.assertRaisesRegex(triage.Rejected, "SECTION_BOUNDS"):
+            scan(pe()[:220] + b"\xff" * 4 + pe()[224:])
+
+    def test_unrecognized_bytes_are_raw(self):
+        report = scan(b"abc")
+        self.assertEqual(report["format"], "RAW")
+        self.assertEqual(report["sha256"],
+                         "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+        self.assertEqual(report["sections"], [])
+        self.assertEqual(set(report), {
+            "format", "schema", "status", "sha256", "size", "high_entropy", "entropy_bits",
+            "sections", "evidence_class", "execution_authorized", "release_authorized",
+            "PROPOSED_ONLY_PUBLISH",
+        })
+
+    def test_valid_multiple_sections_and_ranges(self):
+        data = bytearray(pe(payload=BLOCK, count=2))
+        data[216:220] = pack("<I", 128)
+        data[256:264] = pack("<II", 128, 280 + 128)
+        sections = scan(bytes(data))["sections"]
+        self.assertEqual([(s["index"], s["offset"], s["size"]) for s in sections],
+                         [(0, 280, 128), (1, 408, 128)])
+        data[260:264] = pack("<I", 407)
+        with self.assertRaisesRegex(triage.Rejected, "OVERLAP"):
+            scan(bytes(data))
+
+
+class InterfaceTests(unittest.TestCase):
+    def test_size_cap_and_bounded_stream(self):
+        exact = b"Z" * triage.MAX_BYTES
+        self.assertEqual(scan(exact)["size"], triage.MAX_BYTES)
+        source = BytesIO(exact + b"ZZZZ")
+        code, result = invoke(source, ["--synthetic-sha256", "a" * 64])
+        self.assertEqual(source.tell(), triage.MAX_BYTES + 1)
+        self.assertEqual(code, 2)
+        self.assertEqual(json.loads(result)["FIRST_FAIL"], "INPUT_SIZE")
+        for data in (b"", exact + b"1", bytearray(b"abcd")):
+            with self.assertRaises(triage.Rejected):
+                triage.scan_bytes(data, "a" * 64)
+
+    def test_invalid_cli_rejects_before_read(self):
+        for args in ([], ["fixture.bin"], ["--synthetic-sha256", "bad"],
+                     ["--synthetic-sha256", "a" * 64, "extra"]):
+            stream = BytesIO(b"abc")
+            code, result = invoke(stream, args)
+            self.assertEqual((code, stream.tell()), (2, 0))
+            self.assertEqual(json.loads(result)["FIRST_FAIL"], "EXPECTED_SYNTHETIC_SHA256")
+
+    def test_pin_mismatch_and_invalid_layout_no_partial_report(self):
+        for (code, result), reason in [
+            (invoke(BytesIO(b"MZ"), ["--synthetic-sha256", "0" * 64]), "PIN_MISMATCH"),
+            (cli(b"MZ"), "DOS_HEADER"), (cli(b""), "INPUT_SIZE"),
+        ]:
+            self.assertEqual(code, 2)
+            self.assertEqual(json.loads(result), {"FIRST_FAIL": reason, "STOP": 1,
+                                                  "status": "REJECTED"})
+
+    def test_read_error_no_detail_disclosure(self):
+        class Broken:
+            def read(self, n):
+                raise OSError("fixture-only message")
+
+        code, result = invoke(Broken(), ["--synthetic-sha256", "a" * 64])
+        self.assertEqual(code, 2)
+        self.assertEqual(json.loads(result)["FIRST_FAIL"], "READ_ERROR")
+        self.assertNotIn("fixture-only", result)
+
+    def test_canonical_json_never_emits_source_text(self):
+        data = b"INERT_FIXTURE_MARKER\xff" + "offline.test".encode("utf-16-le")
+        code, output = cli(data)
+        self.assertEqual(code, 0)
+        self.assertEqual(output, cli(data)[1])
+        self.assertNotIn("INERT_FIXTURE_MARKER", output)
+        self.assertNotIn("offline.test", output)
+        report = json.loads(output)
+        self.assertEqual(report, scan(data))
+        self.assertIs(report["release_authorized"], False)
+        self.assertIs(report["execution_authorized"], False)
+        self.assertEqual(report["PROPOSED_ONLY_PUBLISH"], "HELD")
+        self.assertEqual(report["status"], "STATIC_ONLY")
+
+
+if __name__ == "__main__":
+    suite = unittest.defaultTestLoader.loadTestsFromModule(sys.modules[__name__])
+    expected = suite.countTestCases()
+    result = unittest.TestResult()
+    suite.run(result)
+    for case, detail in result.failures + result.errors + result.skipped:
+        print(case, detail, file=sys.stderr)
+    print(f"TESTS={result.testsRun} FAILURES={len(result.failures)} "
+          f"ERRORS={len(result.errors)} SKIPS={len(result.skipped)}")
+    if (not expected or result.testsRun != expected or not result.wasSuccessful()
+            or result.skipped or result.expectedFailures):
+        sys.exit("STOP=1 FIRST_FAIL=TESTS")
+    print("PASS STOP=0 FIRST_FAIL=NONE")

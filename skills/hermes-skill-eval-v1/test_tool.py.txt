@@ -1,0 +1,297 @@
+"""Synthetic receipts and independent test pins. No external evidence."""
+import contextlib
+import hashlib
+import importlib.util
+import io
+import json
+from pathlib import Path
+import sys
+import unittest
+
+
+path = Path(__file__).with_name("tool.py")
+spec = importlib.util.spec_from_file_location("evaluator", path)
+ev = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(ev)
+
+
+def sha(s):
+    return hashlib.sha256(s.encode()).hexdigest()
+
+
+SKILL = "hermes-wave-review"
+BASE = sha("synthetic baseline v1")
+SEALS = [
+    "12bb4393b1c6c8abe694782d0750a934ee8f2b108a3e49fa5673c980ee921537",
+    "ccb5d44ac44d75476ddca4fc48e0b802b338f809b42b9cbc06492690212f2342",
+    "c32f26ad08330a4389b468795570178ec1da455616f13c0afbf7f55a76bbd438",
+    "97616c0a856f758a1ed6c34d6f34436c85f69dcacc8aae90a3daf7bc9d50a2d0",
+]
+
+
+def fixture_input():
+    return ["HELD", SKILL, BASE, *SEALS], Path(__file__).with_name("fixture.json").read_bytes()
+
+
+def bundle(files):
+    pins = "".join(f"{sha(v)}  {k}\n" for k, v in sorted(files.items()))
+    return dict(files, **{"pins.sha256": pins})
+
+
+def sample(i, mode=None, **changes):
+    obj = {
+        "version": "skill-receipt-r1", "skill_id": SKILL, "skill_sha256": BASE,
+        "skill_loaded": True, "transcript_sha256": sha(f"synthetic transcript {i}"),
+        "failure_class": "SKILL_DEFECT" if mode else "NOT_A_SKILL_DEFECT",
+        "holds": {h: "HELD" for h in ev.HOLDS}, "auto_promote": False,
+        "DELETE_AUTHORIZED": 0, "release_authorized": False, "released_holds": [],
+        "tests": 10, "failures": 0, "errors": 0, "skips": 0,
+        "mutants_survived": 0, "leak_hits": 0, "lint_errors": 0,
+    }
+    if mode:
+        obj[mode] = 1
+    obj.update(changes)
+    return bundle({"receipt.json": json.dumps(obj, sort_keys=True)})
+
+
+def fixture():
+    return [sample(1, "mutants_survived", mutants_survived=3),
+            sample(2, "mutants_survived"), sample(3), sample(4, lint_errors=1)]
+
+
+def pack(items):
+    return json.dumps(items).encode(), [sha(x["pins.sha256"]) for x in items]
+
+
+def score(*items, policy="HELD", skill=SKILL, baseline=BASE, seals=None):
+    raw, pins = pack(items)
+    return ev.evaluate(raw, seals=pins if seals is None else seals, proposed_only_publish=policy,
+                       skill_id=skill, baseline_sha256=baseline)
+
+
+def cli(args, raw):
+    stream = io.StringIO()
+    with contextlib.redirect_stdout(stream):
+        rc = ev.main(args, io.BytesIO(raw))
+    return rc, stream.getvalue()
+
+
+class Tests(unittest.TestCase):
+    def test_pinned_fixture(self):
+        args, raw = fixture_input()
+        self.assertEqual(json.loads(raw), fixture())
+        code, result = cli(args, raw)
+        self.assertEqual(code, 3)
+        self.assertEqual(json.loads(result), score(*fixture()))
+        self.assertEqual(cli(args, raw.replace(b"NOT_A_SKILL_DEFECT", b"SKILL_DEFECT"))[0], 2)
+        self.assertEqual(cli(args[:-1], raw)[0], 2)
+        self.assertEqual(cli(args + [sha("unused")], raw)[0], 2)
+
+    def test_scoring_and_provenance(self):
+        items = fixture()
+        packet = score(*items)
+        self.assertEqual((packet["runs"], packet["tests"], packet["clean_runs"],
+                          packet["effectiveness_bp"]), (4, 40, 1, 2500))
+        self.assertEqual(packet["modes"]["mutants_survived"], {
+            "observed_runs": 4, "affected_runs": 2, "total": 4, "recurring": True, "defect_runs": 2})
+        proposal = packet["proposal"]
+        self.assertEqual(proposal["mode"], "mutants_survived")
+        self.assertEqual(proposal["baseline_sha256"], BASE)
+        self.assertEqual(proposal["proposed_addition"],
+                         {"file": "SKILL.md", "line": "- " + ev.LESSONS["mutants_survived"]})
+        self.assertEqual({row["seal_sha256"] for row in proposal["evidence"]}, set(pack(items[:2])[1]))
+        self.assertEqual(packet["proposal_sha256"], sha(ev.canonical(proposal)))
+        self.assertEqual(proposal["state"], "PROPOSED_ONLY")
+        self.assertTrue(proposal["owner_approval_required"])
+        self.assertEqual([x for x in proposal["markdown"].splitlines() if x.startswith("## ")],
+                         ["## Requested Action", "## Files Affected", "## Reason",
+                          "## Risk", "## Rollback Plan", "## Exact Commands Needed"])
+
+    def test_order_and_repeat_independence(self):
+        items = fixture()
+        expected = ev.canonical(score(*items))
+        for order in (items, items[::-1], items[1:] + items[:1]):
+            self.assertEqual(expected, ev.canonical(score(*order, seals=pack(items)[1])))
+
+    def test_three_failure_modes(self):
+        for mode in ("leak_hits", "mutants_survived", "lint_errors"):
+            p = score(sample(1, mode), sample(2, mode), sample(3))
+            self.assertEqual(p["effectiveness_bp"], 3333)
+            self.assertEqual(p["proposal"]["mode"], mode)
+            self.assertIn(ev.LESSONS[mode], p["proposal"]["markdown"])
+
+    def test_one_lesson_tie_break(self):
+        cases = [sample(i, k) for i, k in enumerate(list(ev.LESSONS) * 2)]
+        self.assertEqual(score(*cases)["proposal"]["mode"], "leak_hits")
+        self.assertEqual(score(*cases, sample(6, "lint_errors"))["proposal"]["mode"], "lint_errors")
+
+    def test_no_blame_by_association(self):
+        p = score(sample(1, "leak_hits"), sample(2, leak_hits=7), sample(3, errors=1))
+        self.assertTrue(p["modes"]["leak_hits"]["recurring"])
+        self.assertIsNone(p["proposal"])
+        self.assertIsNone(score(sample(1, "lint_errors", lint_errors=100))["proposal"])
+        with self.assertRaisesRegex(ev.Rejected, "^AMBIGUOUS_DEFECT$"):
+            score(sample(1, "lint_errors", mutants_survived=1))
+
+    def test_no_success_path_to_promotion(self):
+        for p in (score(sample(1)), score(*fixture())):
+            self.assertEqual(p["state"], "HOLD")
+            self.assertEqual(p["evidence_class"], "FIXTURE")
+            self.assertEqual(p["safety_gate"], "GATE_NOT_RUN")
+            self.assertEqual(len(p["holds"]), 19)
+            self.assertEqual(set(p["holds"].values()), {"HELD"})
+            for obj in [p] + ([p["proposal"]] if p["proposal"] else []):
+                self.assertEqual(obj["PROPOSED_ONLY_PUBLISH"], "HELD")
+                self.assertIs(obj["release_authorized"], False)
+                self.assertIs(obj["auto_promote"], False)
+                self.assertIs(obj["promotion_authorized"], False)
+                self.assertEqual(obj["released_holds"], [])
+        self.assertEqual(score(sample(1))["effectiveness_bp"], 10000)
+
+    def test_publication_policy_fails_closed(self):
+        for bad in (None, True, 0, "", "held", "HELD ", "RELEASED", "PUBLISH"):
+            with self.assertRaisesRegex(ev.Rejected, "^PUBLISH_HOLD$"):
+                score(*fixture(), policy=bad)
+        for attack in ({"released_holds": ["PROPOSED_ONLY_PUBLISH"]}, {"release_authorized": 0},
+                       {"release_authorized": True}, {"auto_promote": True}, {"auto_promote": 0},
+                       {"DELETE_AUTHORIZED": True}, {"DELETE_AUTHORIZED": 1},
+                       {"promotion_authorized": True}, {"evidence_class": "NATIVE"},
+                       {"target": "../SKILL.md"}, {"publish": False}):
+            with self.assertRaises(ev.Rejected):
+                score(*fixture(), sample(9, **attack))
+
+    def test_all_holds_required(self):
+        for key in ev.HOLDS:
+            for replacement in (None, "RELEASED"):
+                holds = dict.fromkeys(ev.HOLDS, "HELD")
+                del holds[key]
+                if replacement:
+                    holds[key] = replacement
+                with self.assertRaisesRegex(ev.Rejected, "^HOLD_BREACH$"):
+                    score(*fixture(), sample(9, holds=holds))
+
+    def test_drift_scope_and_attribution(self):
+        for change in ({"skill_id": "research"}, {"skill_loaded": 1}, {"skill_loaded": False},
+                       {"skill_sha256": sha("different")}, {"transcript_sha256": "0"*64},
+                       {"failure_class": "ASSUME_DEFECT"}, {"failure_class": "SKILL_DEFECT"}):
+            with self.assertRaises(ev.Rejected):
+                score(*fixture(), sample(9, **change))
+        for skill in ("../SKILL.md", "AGENTS.md", "unknown", None):
+            with self.assertRaises(ev.Rejected):
+                score(sample(1, skill_id=skill), skill=skill)
+        with self.assertRaises(ev.Rejected):
+            score(sample(1), baseline=None)
+
+    def test_bad_counts_and_skipped_work(self):
+        for key in ev.COUNTS:
+            for value in (None, True, -1, 0.0, "1", 10**9 + 1):
+                with self.assertRaises(ev.Rejected):
+                    score(sample(1, **{key: value}))
+        for invalid in ({"tests": 0}, {"skips": 1}, {"failures": 9, "errors": 2}):
+            with self.assertRaisesRegex(ev.Rejected, "^UNSCORED$"):
+                score(sample(1, **invalid))
+
+    def test_untrusted_or_partial_seal(self):
+        one = sample(1)
+        for seals in ([], ["0"*64], [sha("forged")], [sha("1"), sha("2")]):
+            with self.assertRaises(ev.Rejected):
+                score(one, seals=seals)
+        pins = pack([one])[1]
+        other = sample(2)
+        with self.assertRaises(ev.Rejected):
+            score(other, seals=pins)
+        for bad in ({"pins.sha256": one["pins.sha256"]}, {**one, "receipt.json": "{}"},
+                    {**one, "extra": "unsealed"}, bundle({"other": "no metrics"}),
+                    bundle({"RESULT.md": "unscored", "receipt.json": one["receipt.json"]})):
+            with self.assertRaises(ev.Rejected):
+                score(bad)
+
+    def test_extra_members_and_legacy_reports_rejected(self):
+        for item in (bundle({"receipt.json": sample(1)["receipt.json"], "extra": "ignored"}),
+                     bundle({"RESULT.md": "A=B"}), bundle({"receipt.json": ""})):
+            with self.assertRaises(ev.Rejected):
+                score(item)
+        self.assertEqual(cli(["HELD", "-", "-", BASE], b"[]")[0], 2)
+
+    def test_manifest_alias_and_path_rejection(self):
+        for key in ("../up", "/outside", "A/B", ".hidden", "RECEIPT.JSON", "a.", "a\\b"):
+            with self.assertRaises(ev.Rejected):
+                score(bundle({"receipt.json": sample(1)["receipt.json"], key: "ignored"}))
+        dup = sample(1)
+        dup["pins.sha256"] *= 2
+        with self.assertRaises(ev.Rejected):
+            score(dup)
+
+    def test_repackaging_is_not_a_second_incident(self):
+        with self.assertRaisesRegex(ev.Rejected, "^DUPLICATE_SEAL$"):
+            score(sample(1), sample(1))
+        with self.assertRaisesRegex(ev.Rejected, "^DUPLICATE_OBSERVATION$"):
+            score(sample(1, "leak_hits"), sample(1, "leak_hits", leak_hits=2))
+
+    def test_json_and_input_bounds(self):
+        for raw in (b"", b"\xff", b"{}", b"[{}", b'[{"a":1,"a":2}]',
+                    b"[" * 1500, b" " * (ev.LIMIT + 1)):
+            with self.assertRaises(ev.Rejected):
+                ev.evaluate(raw, seals=[BASE], proposed_only_publish="HELD",
+                            skill_id=SKILL, baseline_sha256=BASE)
+        for text in ('{"release_authorized":true,"release_authorized":false}', '[]', '{}', 'broken'):
+            with self.assertRaises(ev.Rejected):
+                score(bundle({"receipt.json": text}))
+
+    def test_embedded_duplicate_or_malformed_receipt(self):
+        body = sample(1)["receipt.json"]
+        for text in (body.replace('"tests":', '"tests":5,"tests":'),
+                     body.replace('"HELD"', 'true', 1), body + "{}", "[]"):
+            with self.assertRaises(ev.Rejected):
+                score(bundle({"receipt.json": text}))
+
+    def test_manifest_must_bind_exact_name_and_bytes(self):
+        item = sample(1)
+        line = item["pins.sha256"]
+        for bad in (line[:-1], line + "\n", line.replace("  ", " "),
+                    line.replace("receipt", "Receipt"), line.replace("  ", "  ./"),
+                    line.replace("\n", "\r\n"), line.replace("receipt", "../receipt")):
+            with self.assertRaisesRegex(ev.Rejected, "^MEMBER_DIGEST$"):
+                score({"pins.sha256": bad, "receipt.json": item["receipt.json"]})
+
+    def test_cli_bounded_read_and_redacted_io_failure(self):
+        class Broken:
+            def read(self, n):
+                raise OSError("private detail")
+
+        args, raw = fixture_input()
+        self.assertEqual(cli(args, raw.ljust(ev.LIMIT))[0], 3)
+        stream = io.BytesIO(raw.ljust(ev.LIMIT + 10))
+        for source, expected in ((stream, "SIZE"), (Broken(), "READ")):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(ev.main(args, source), 2)
+            self.assertEqual(json.loads(out.getvalue()),
+                             {"state": "REJECT", "STOP": 1, "FIRST_FAIL": expected})
+        self.assertEqual(stream.tell(), ev.LIMIT + 1)
+
+    def test_cli_hold_and_redacted_rejection(self):
+        raw, seals = pack(fixture())
+        code, out = cli(["HELD", SKILL, BASE, *seals], raw)
+        self.assertEqual((code, out), (3, ev.canonical(score(*fixture())) + "\n"))
+        for args in ([], ["OPEN", SKILL, BASE, *seals], ["HELD", SKILL, BASE, *seals, "--publish"]):
+            rc, err = cli(args, raw)
+            self.assertEqual(rc, 2)
+            self.assertEqual(json.loads(err)["state"], "REJECT")
+            self.assertNotIn("proposal", err)
+        self.assertNotIn("private-input", cli(["HELD", "-", "-", BASE], b"private-input")[1])
+
+
+if __name__ == "__main__":
+    suite = unittest.defaultTestLoader.loadTestsFromModule(sys.modules[__name__])
+    expected = suite.countTestCases()
+    result = unittest.TestResult()
+    suite.run(result)
+    for case, detail in result.failures + result.errors + result.skipped:
+        print(case, detail, file=sys.stderr)
+    print(f"TESTS={result.testsRun} FAILURES={len(result.failures)} "
+          f"ERRORS={len(result.errors)} SKIPS={len(result.skipped)}")
+    if (not expected or result.testsRun != expected or not result.wasSuccessful()
+            or result.skipped or result.expectedFailures):
+        sys.exit("STOP=1 FIRST_FAIL=TESTS")
+    print("PASS STOP=0 FIRST_FAIL=NONE")
